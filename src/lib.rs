@@ -21,6 +21,8 @@ mod os;        pub use os::*;
 mod sdk;       pub use sdk::*;
 mod string;    pub use string::*;
 mod variant;   pub use variant::*;
+#[cfg(all(test, unix))]
+mod process_exit_tests;
 
 #[cfg(target_os = "windows")]
 use libloading::os::windows as dl;

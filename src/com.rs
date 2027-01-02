@@ -140,8 +140,9 @@ pub(crate) fn keep_alive<T: Send + 'static>(value: T) -> ComPtrRefGuard {
     ComObject::create(Owned(value)).add_ref_and_get_guard()
 }
 
-/// How long [`release_before`] waits for the SDK to let go of an object.
-const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long [`release_before`] waits for the SDK to let go of an object. Shorter than the eight
+/// seconds that the exit of the process waits for it.
+const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(7);
 
 /// Release `object` once the caller's is the last reference to it, so that its
 /// destruction runs, to completion, inside this release; then drop `dependents` —
@@ -183,76 +184,14 @@ pub(crate) unsafe fn release_before<T: 'static, D: Send + 'static>(object: ComPt
     if !in_sdk_call() {
         release();
     } else {
-        let deferred = DeferredRelease::begin();
-        let run = move || {
-            let _deferred = deferred;
-            release();
-        };
-        if let Err(e) = std::thread::Builder::new().name("braw-release".into()).spawn(run) {
+        // The SDK unloads its decoder plugin (`libDecoderCUDA`, `libDecoderOpenCL`) from an
+        // exit handler of its own, and the GPU driver tears itself down in another. Nobody
+        // joins this thread, so the exit of the process waits for it before they run.
+        let thread = std::thread::Builder::new().name("braw-release".into());
+        if let Err(e) = gpu_handle_types::spawn_driver_thread(thread, release) {
             log::error!("cannot start a thread to release an SDK object ({e}); leaking it and what it uses");
         }
     }
-}
-
-/// A [`release_before`] running on a thread of its own, counted until it ends.
-///
-/// The SDK unloads its decoder plugin (`libDecoderCUDA`, `libDecoderOpenCL`) from an
-/// exit handler of its own, so a codec still being destroyed on such a thread when
-/// the process exits runs on in unmapped code and faults. The exit handler that
-/// [`begin`](Self::begin) registers waits for these first: exit handlers run in the
-/// reverse order of registration, and this one is registered after the SDK's, since
-/// a release presupposes a codec. On Windows the process's other threads are ended
-/// before any DLL is unloaded, so there is nothing to wait for. Under Miri, which
-/// cannot call `atexit`, the releases are counted and nothing is registered: there is
-/// no SDK to unload a plugin.
-struct DeferredRelease;
-
-#[cfg(unix)]
-static DEFERRED_RELEASES: (std::sync::Mutex<usize>, std::sync::Condvar) =
-    (std::sync::Mutex::new(0), std::sync::Condvar::new());
-
-#[cfg(all(unix, not(miri)))]
-unsafe extern "C" {
-    fn atexit(handler: extern "C" fn()) -> core::ffi::c_int;
-}
-
-impl DeferredRelease {
-    fn begin() -> Self {
-        #[cfg(unix)]
-        {
-            #[cfg(not(miri))]
-            {
-                static AT_EXIT: std::sync::Once = std::sync::Once::new();
-                // SAFETY: registers a plain `extern "C"` function, which stays valid.
-                AT_EXIT.call_once(|| unsafe {
-                    atexit(wait_for_deferred_releases);
-                });
-            }
-            *DEFERRED_RELEASES.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-        }
-        Self
-    }
-}
-
-impl Drop for DeferredRelease {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let (count, done) = &DEFERRED_RELEASES;
-            *count.lock().unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
-            done.notify_all();
-        }
-    }
-}
-
-/// The exit handler: wait for the deferred releases still running. Bounded, so a
-/// release the SDK never lets finish cannot hang the exit: one waits
-/// [`RELEASE_TIMEOUT`] for the SDK's references and then destroys the object.
-#[cfg(all(unix, not(miri)))]
-extern "C" fn wait_for_deferred_releases() {
-    let (count, done) = &DEFERRED_RELEASES;
-    let pending = count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = done.wait_timeout_while(pending, RELEASE_TIMEOUT * 2, |n| *n > 0);
 }
 
 /// Move `buffer` where the SDK may keep a pointer to its bytes. Returns the bytes,
@@ -869,6 +808,33 @@ mod tests {
         released.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert_eq!(*log.lock().unwrap(), ["object", "dependent"]);
         sdk.join().unwrap();
+    }
+
+    /// A release still running on its own thread when the process ends, as the last thing the
+    /// program did, is over before the GPU driver goes: what the SDK let go of late, and what
+    /// it used. So it is for a driver that was loaded after an earlier release.
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "runs this program as a child process, which Miri cannot")]
+    fn a_release_on_its_own_thread_is_over_when_the_process_ends() {
+        use crate::process_exit_tests::{ InDriver, WORK, driver_work_is_done_at_exit, load_driver };
+
+        let name = "a_release_on_its_own_thread_is_over_when_the_process_ends";
+        driver_work_is_done_at_exit(module_path!(), name, || {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let (earlier, let_go, sdk) = object_held_elsewhere(&log);
+            ffi_guard("test", (), || unsafe { release_before(earlier, ()) });
+            let_go.send(()).unwrap();
+            sdk.join().unwrap();
+
+            load_driver();
+            let (object, let_go, _sdk) = object_held_elsewhere(&log);
+            ffi_guard("test", (), || unsafe { release_before(object, InDriver) });
+            std::thread::spawn(move || {
+                std::thread::sleep(WORK / 2);
+                let_go.send(()).unwrap();
+            });
+        });
     }
 
     #[test]

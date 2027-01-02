@@ -9,6 +9,16 @@ built on: `0.1.0+6.0` is built on SDK 6.0.
 
 ## [Unreleased]
 
+### Changed
+
+- The exit of the process waits for a codec that is still being destroyed on a thread of its
+  own through `gpu-handle-types` (`DriverWork`), no longer with an exit handler of this crate's:
+  ten seconds at most for everything in the process that waits there, where it could take
+  twenty beside that. A forked child no longer waits, and a GPU driver that was loaded after
+  the first such release no longer goes before a later one is over.
+- An object that the SDK still has references to is waited for seven seconds, not ten, before
+  what it uses is left to the end of the process: the exit of the process waits for eight.
+
 ## [0.1.0+6.0] - 2026-10-11
 
 Initial release, based on Blackmagic RAW SDK 6.0.

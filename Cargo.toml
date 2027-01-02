@@ -14,6 +14,9 @@ include = ["/src", "/examples", "/tests", "/README.md", "/CHANGELOG.md", "/LICEN
 
 [dependencies]
 atomic-waker = "1.1"
+# `spawn_driver_thread`: the exit of the process waits for a release on a thread of its own,
+# with one deadline for everything in the process that uses it.
+gpu-handle-types = { version = "0.10.3", default-features = false }
 libloading = "0.9"
 log = "0.4.20"
 pastey = "0.2"

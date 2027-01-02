@@ -13,6 +13,8 @@ allow = [
     "Apache-2.0",
     "ISC",
     "MIT",
+    # unicode-ident, through thiserror (gpu-handle-types).
+    "Unicode-3.0",
 ]
 
 [bans]
